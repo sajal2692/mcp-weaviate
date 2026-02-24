@@ -464,4 +464,6 @@ class TestGetCollectionObjectsTool:
         assert results[0]["id"] == "obj-1"
         assert results[0]["properties"]["title"] == "Object 1"
 
-        mock_collection.query.fetch_objects.assert_called_once_with(limit=10, offset=0)
+        mock_collection.query.fetch_objects.assert_called_once_with(
+            limit=10, offset=0, filters=None
+        )

@@ -1,10 +1,118 @@
 import logging
 from typing import Any
 
-from weaviate.classes.query import MetadataQuery
+from weaviate.classes.query import Filter, MetadataQuery
 
 from src.config import WeaviateConfig
 from src.weaviate_client import WeaviateClientManager
+
+# Supported filter operators mapped to Filter.by_property methods
+FILTER_OPERATORS = {
+    "Equal",
+    "NotEqual",
+    "GreaterThan",
+    "GreaterThanEqual",
+    "LessThan",
+    "LessThanEqual",
+    "Like",
+    "ContainsAny",
+    "ContainsAll",
+    "IsNone",
+}
+
+OPERATOR_METHOD_MAP = {
+    "Equal": "equal",
+    "NotEqual": "not_equal",
+    "GreaterThan": "greater_than",
+    "GreaterThanEqual": "greater_or_equal",
+    "LessThan": "less_than",
+    "LessThanEqual": "less_or_equal",
+    "Like": "like",
+    "ContainsAny": "contains_any",
+    "ContainsAll": "contains_all",
+    "IsNone": "is_none",
+}
+
+
+def build_filter(filter_config: dict[str, Any]) -> Any:
+    """Build a Weaviate Filter object from a JSON-serializable dict.
+
+    Supports single property filters and compound And/Or filters.
+
+    Single filter format:
+        {
+            "property": "name",
+            "operator": "Equal",
+            "value": "John"
+        }
+
+    Compound filter format (And):
+        {
+            "operator": "And",
+            "operands": [
+                {"property": "age", "operator": "GreaterThan", "value": 18},
+                {"property": "status", "operator": "Equal", "value": "active"}
+            ]
+        }
+
+    Compound filter format (Or):
+        {
+            "operator": "Or",
+            "operands": [
+                {"property": "category", "operator": "Equal", "value": "A"},
+                {"property": "category", "operator": "Equal", "value": "B"}
+            ]
+        }
+
+    Supported operators:
+        Equal, NotEqual, GreaterThan, GreaterThanEqual, LessThan,
+        LessThanEqual, Like, ContainsAny, ContainsAll, IsNone
+
+    Args:
+        filter_config: A dict describing the filter.
+
+    Returns:
+        A Weaviate _Filters object ready to pass to query methods.
+
+    Raises:
+        ValueError: If the filter configuration is invalid.
+    """
+    operator = filter_config.get("operator")
+    if not operator:
+        raise ValueError("Filter must include an 'operator' field")
+
+    # Handle compound filters (And / Or)
+    if operator == "And":
+        operands = filter_config.get("operands")
+        if not operands or not isinstance(operands, list) or len(operands) < 2:
+            raise ValueError("'And' operator requires an 'operands' list with at least 2 filters")
+        return Filter.all_of([build_filter(op) for op in operands])
+
+    if operator == "Or":
+        operands = filter_config.get("operands")
+        if not operands or not isinstance(operands, list) or len(operands) < 2:
+            raise ValueError("'Or' operator requires an 'operands' list with at least 2 filters")
+        return Filter.any_of([build_filter(op) for op in operands])
+
+    # Handle single property filters
+    if operator not in FILTER_OPERATORS:
+        raise ValueError(
+            f"Unsupported operator '{operator}'. "
+            f"Supported: {', '.join(sorted(FILTER_OPERATORS | {'And', 'Or'}))}"
+        )
+
+    prop = filter_config.get("property")
+    if not prop:
+        raise ValueError(f"Filter with operator '{operator}' must include a 'property' field")
+
+    if "value" not in filter_config:
+        raise ValueError(f"Filter with operator '{operator}' must include a 'value' field")
+
+    value = filter_config["value"]
+    method_name = OPERATOR_METHOD_MAP[operator]
+    filter_obj = Filter.by_property(prop)
+    method = getattr(filter_obj, method_name)
+    return method(value)
 
 
 def register_tools(mcp: Any, config: WeaviateConfig) -> None:
@@ -193,6 +301,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         collection_name: str,
         tenant_id: str | None = None,
         limit: int = 5,
+        where_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Search for objects in Weaviate using vector similarity.
 
@@ -205,6 +314,12 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             collection_name: Name of the collection to search in.
             tenant_id: Optional tenant ID for multi-tenant collections.
             limit: Maximum number of results to return (default: 5).
+            where_filter: Optional filter to narrow results. Supports:
+                - Single: {"property": "age", "operator": "GreaterThan", "value": 18}
+                - And: {"operator": "And", "operands": [filter1, filter2]}
+                - Or: {"operator": "Or", "operands": [filter1, filter2]}
+                Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
+                LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
 
         Returns:
             dict: Search results including:
@@ -229,9 +344,17 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 client = client_manager.get_client()
                 collection = client.collections.get(collection_name)
 
+            # Build filter if provided
+            weaviate_filter = None
+            if where_filter:
+                weaviate_filter = build_filter(where_filter)
+
             # Perform vector search using the query text
             response = collection.query.near_text(
-                query=query, limit=limit, return_metadata=MetadataQuery(score=True)
+                query=query,
+                limit=limit,
+                filters=weaviate_filter,
+                return_metadata=MetadataQuery(score=True),
             )
 
             results = []
@@ -273,6 +396,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         collection_name: str,
         tenant_id: str | None = None,
         limit: int = 5,
+        where_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Search for objects in Weaviate using BM25 keyword search.
 
@@ -285,6 +409,12 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             collection_name: Name of the collection to search in.
             tenant_id: Optional tenant ID for multi-tenant collections.
             limit: Maximum number of results to return (default: 5).
+            where_filter: Optional filter to narrow results. Supports:
+                - Single: {"property": "age", "operator": "GreaterThan", "value": 18}
+                - And: {"operator": "And", "operands": [filter1, filter2]}
+                - Or: {"operator": "Or", "operands": [filter1, filter2]}
+                Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
+                LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
 
         Returns:
             dict: Search results including:
@@ -309,9 +439,17 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 client = client_manager.get_client()
                 collection = client.collections.get(collection_name)
 
+            # Build filter if provided
+            weaviate_filter = None
+            if where_filter:
+                weaviate_filter = build_filter(where_filter)
+
             # Perform BM25 keyword search
             response = collection.query.bm25(
-                query=query, limit=limit, return_metadata=MetadataQuery(score=True)
+                query=query,
+                limit=limit,
+                filters=weaviate_filter,
+                return_metadata=MetadataQuery(score=True),
             )
 
             results = []
@@ -355,6 +493,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         tenant_id: str | None = None,
         alpha: float = 0.3,
         limit: int = 5,
+        where_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Internal helper function to perform hybrid search.
 
@@ -383,11 +522,17 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 client = client_manager.get_client()
                 collection = client.collections.get(collection_name)
 
+            # Build filter if provided
+            weaviate_filter = None
+            if where_filter:
+                weaviate_filter = build_filter(where_filter)
+
             # Perform hybrid search
             response = collection.query.hybrid(
                 query=query,
                 alpha=alpha,
                 limit=limit,
+                filters=weaviate_filter,
                 return_metadata=MetadataQuery(score=True),
             )
 
@@ -435,6 +580,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         tenant_id: str | None = None,
         alpha: float = 0.3,
         limit: int = 5,
+        where_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Search for objects using hybrid search (BM25 + vector).
 
@@ -453,6 +599,12 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 - 0.5 = equal weight (50% each)
                 - 0.3 = default (30% vector, 70% keyword)
             limit: Maximum number of results to return (default: 5).
+            where_filter: Optional filter to narrow results. Supports:
+                - Single: {"property": "age", "operator": "GreaterThan", "value": 18}
+                - And: {"operator": "And", "operands": [filter1, filter2]}
+                - Or: {"operator": "Or", "operands": [filter1, filter2]}
+                Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
+                LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
 
         Returns:
             dict: Search results including:
@@ -474,6 +626,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             tenant_id=tenant_id,
             alpha=alpha,
             limit=limit,
+            where_filter=where_filter,
         )
 
     @mcp.tool
@@ -482,6 +635,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         collection_name: str,
         tenant_id: str | None = None,
         limit: int = 5,
+        where_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Search for objects in Weaviate (uses hybrid search by default).
 
@@ -495,6 +649,12 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             collection_name: Name of the collection to search in.
             tenant_id: Optional tenant ID for multi-tenant collections.
             limit: Maximum number of results to return (default: 5).
+            where_filter: Optional filter to narrow results. Supports:
+                - Single: {"property": "age", "operator": "GreaterThan", "value": 18}
+                - And: {"operator": "And", "operands": [filter1, filter2]}
+                - Or: {"operator": "Or", "operands": [filter1, filter2]}
+                Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
+                LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
 
         Returns:
             dict: Search results (same format as hybrid_search).
@@ -506,6 +666,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             tenant_id=tenant_id,
             alpha=0.3,  # Default balanced towards keyword search
             limit=limit,
+            where_filter=where_filter,
         )
 
     @mcp.tool
@@ -514,6 +675,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         tenant_id: str | None = None,
         limit: int = 10,
         offset: int = 0,
+        where_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Get objects from a specific collection.
 
@@ -526,6 +688,12 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             tenant_id: Optional tenant ID for multi-tenant collections.
             limit: Maximum number of objects to return (default: 10).
             offset: Number of objects to skip for pagination (default: 0).
+            where_filter: Optional filter to narrow results. Supports:
+                - Single: {"property": "age", "operator": "GreaterThan", "value": 18}
+                - And: {"operator": "And", "operands": [filter1, filter2]}
+                - Or: {"operator": "Or", "operands": [filter1, filter2]}
+                Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
+                LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
 
         Returns:
             dict: Retrieved objects including:
@@ -550,7 +718,14 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 client = client_manager.get_client()
                 collection = client.collections.get(collection_name)
 
-            response = collection.query.fetch_objects(limit=limit, offset=offset)
+            # Build filter if provided
+            weaviate_filter = None
+            if where_filter:
+                weaviate_filter = build_filter(where_filter)
+
+            response = collection.query.fetch_objects(
+                limit=limit, offset=offset, filters=weaviate_filter
+            )
 
             results = []
             for obj in response.objects:
