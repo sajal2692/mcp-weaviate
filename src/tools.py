@@ -1,7 +1,7 @@
 import logging
 from typing import Any
 
-from weaviate.classes.query import Filter, MetadataQuery
+from weaviate.classes.query import Filter, MetadataQuery, Rerank
 
 from src.config import WeaviateConfig
 from src.weaviate_client import WeaviateClientManager
@@ -113,6 +113,29 @@ def build_filter(filter_config: dict[str, Any]) -> Any:
     filter_obj = Filter.by_property(prop)
     method = getattr(filter_obj, method_name)
     return method(value)
+
+
+def build_rerank(rerank_config: dict[str, Any]) -> Rerank:
+    """Build a Weaviate Rerank object from a JSON-serializable dict.
+
+    Format:
+        {"property": "content"}
+        {"property": "content", "query": "custom rerank query"}
+
+    Args:
+        rerank_config: A dict with 'property' (required) and 'query' (optional).
+
+    Returns:
+        A Weaviate Rerank object ready to pass to query methods.
+
+    Raises:
+        ValueError: If the rerank configuration is invalid.
+    """
+    prop = rerank_config.get("property")
+    if not prop:
+        raise ValueError("Rerank config must include a 'property' field")
+    query = rerank_config.get("query")
+    return Rerank(prop=prop, query=query)
 
 
 def register_tools(mcp: Any, config: WeaviateConfig) -> None:
@@ -302,6 +325,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         tenant_id: str | None = None,
         limit: int = 5,
         where_filter: dict[str, Any] | None = None,
+        rerank: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Search for objects in Weaviate using vector similarity.
 
@@ -320,6 +344,10 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 - Or: {"operator": "Or", "operands": [filter1, filter2]}
                 Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
                 LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
+            rerank: Optional reranking configuration. Requires a reranker module
+                enabled on the Weaviate server (e.g., reranker-cohere). Format:
+                    {"property": "content"}
+                    {"property": "content", "query": "custom rerank query"}
 
         Returns:
             dict: Search results including:
@@ -328,6 +356,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                     - collection: collection name
                     - properties: object properties
                     - distance: vector distance (lower is more similar)
+                    - rerank_score: reranking score (if rerank was used)
                 - total: number of results returned
                 - query: the original query
                 - collection_name: searched collection
@@ -349,12 +378,18 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             if where_filter:
                 weaviate_filter = build_filter(where_filter)
 
+            # Build rerank if provided
+            weaviate_rerank = None
+            if rerank:
+                weaviate_rerank = build_rerank(rerank)
+
             # Perform vector search using the query text
             # Note: near_text uses distance (not score) as the relevance metric
             response = collection.query.near_text(
                 query=query,
                 limit=limit,
                 filters=weaviate_filter,
+                rerank=weaviate_rerank,
                 return_metadata=MetadataQuery(distance=True),
             )
 
@@ -369,6 +404,10 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 # Add distance if available (lower distance = more similar)
                 if hasattr(obj.metadata, "distance") and obj.metadata.distance is not None:
                     result["distance"] = float(obj.metadata.distance)
+
+                # Add rerank score if available
+                if hasattr(obj.metadata, "rerank_score") and obj.metadata.rerank_score is not None:
+                    result["rerank_score"] = float(obj.metadata.rerank_score)
 
                 results.append(result)
 
@@ -398,6 +437,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         tenant_id: str | None = None,
         limit: int = 5,
         where_filter: dict[str, Any] | None = None,
+        rerank: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Search for objects in Weaviate using BM25 keyword search.
 
@@ -416,6 +456,10 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 - Or: {"operator": "Or", "operands": [filter1, filter2]}
                 Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
                 LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
+            rerank: Optional reranking configuration. Requires a reranker module
+                enabled on the Weaviate server (e.g., reranker-cohere). Format:
+                    {"property": "content"}
+                    {"property": "content", "query": "custom rerank query"}
 
         Returns:
             dict: Search results including:
@@ -424,6 +468,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                     - collection: collection name
                     - properties: object properties
                     - score: BM25 relevance score
+                    - rerank_score: reranking score (if rerank was used)
                 - total: number of results returned
                 - query: the original query
                 - collection_name: searched collection
@@ -445,11 +490,17 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             if where_filter:
                 weaviate_filter = build_filter(where_filter)
 
+            # Build rerank if provided
+            weaviate_rerank = None
+            if rerank:
+                weaviate_rerank = build_rerank(rerank)
+
             # Perform BM25 keyword search
             response = collection.query.bm25(
                 query=query,
                 limit=limit,
                 filters=weaviate_filter,
+                rerank=weaviate_rerank,
                 return_metadata=MetadataQuery(score=True),
             )
 
@@ -464,6 +515,10 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 # Add score if available
                 if hasattr(obj.metadata, "score") and obj.metadata.score is not None:
                     result["score"] = float(obj.metadata.score)
+
+                # Add rerank score if available
+                if hasattr(obj.metadata, "rerank_score") and obj.metadata.rerank_score is not None:
+                    result["rerank_score"] = float(obj.metadata.rerank_score)
 
                 results.append(result)
 
@@ -495,6 +550,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         alpha: float = 0.3,
         limit: int = 5,
         where_filter: dict[str, Any] | None = None,
+        rerank: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Internal helper function to perform hybrid search.
 
@@ -528,12 +584,18 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             if where_filter:
                 weaviate_filter = build_filter(where_filter)
 
+            # Build rerank if provided
+            weaviate_rerank = None
+            if rerank:
+                weaviate_rerank = build_rerank(rerank)
+
             # Perform hybrid search
             response = collection.query.hybrid(
                 query=query,
                 alpha=alpha,
                 limit=limit,
                 filters=weaviate_filter,
+                rerank=weaviate_rerank,
                 return_metadata=MetadataQuery(score=True),
             )
 
@@ -548,6 +610,10 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 # Add score if available
                 if hasattr(obj.metadata, "score") and obj.metadata.score is not None:
                     result["score"] = float(obj.metadata.score)
+
+                # Add rerank score if available
+                if hasattr(obj.metadata, "rerank_score") and obj.metadata.rerank_score is not None:
+                    result["rerank_score"] = float(obj.metadata.rerank_score)
 
                 results.append(result)
 
@@ -582,6 +648,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         alpha: float = 0.3,
         limit: int = 5,
         where_filter: dict[str, Any] | None = None,
+        rerank: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Search for objects using hybrid search (BM25 + vector).
 
@@ -606,6 +673,10 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 - Or: {"operator": "Or", "operands": [filter1, filter2]}
                 Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
                 LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
+            rerank: Optional reranking configuration. Requires a reranker module
+                enabled on the Weaviate server (e.g., reranker-cohere). Format:
+                    {"property": "content"}
+                    {"property": "content", "query": "custom rerank query"}
 
         Returns:
             dict: Search results including:
@@ -614,6 +685,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                     - collection: collection name
                     - properties: object properties
                     - score: combined relevance score
+                    - rerank_score: reranking score (if rerank was used)
                 - total: number of results returned
                 - query: the original query
                 - collection_name: searched collection
@@ -628,6 +700,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             alpha=alpha,
             limit=limit,
             where_filter=where_filter,
+            rerank=rerank,
         )
 
     @mcp.tool
@@ -637,6 +710,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         tenant_id: str | None = None,
         limit: int = 5,
         where_filter: dict[str, Any] | None = None,
+        rerank: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Search for objects in Weaviate (uses hybrid search by default).
 
@@ -656,6 +730,10 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 - Or: {"operator": "Or", "operands": [filter1, filter2]}
                 Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
                 LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
+            rerank: Optional reranking configuration. Requires a reranker module
+                enabled on the Weaviate server (e.g., reranker-cohere). Format:
+                    {"property": "content"}
+                    {"property": "content", "query": "custom rerank query"}
 
         Returns:
             dict: Search results (same format as hybrid_search).
@@ -668,6 +746,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             alpha=0.3,  # Default balanced towards keyword search
             limit=limit,
             where_filter=where_filter,
+            rerank=rerank,
         )
 
     @mcp.tool
