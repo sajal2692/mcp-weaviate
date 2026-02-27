@@ -327,7 +327,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                     - id: object UUID
                     - collection: collection name
                     - properties: object properties
-                    - score: similarity score (0-1, higher is better)
+                    - distance: vector distance (lower is more similar)
                 - total: number of results returned
                 - query: the original query
                 - collection_name: searched collection
@@ -350,11 +350,12 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 weaviate_filter = build_filter(where_filter)
 
             # Perform vector search using the query text
+            # Note: near_text uses distance (not score) as the relevance metric
             response = collection.query.near_text(
                 query=query,
                 limit=limit,
                 filters=weaviate_filter,
-                return_metadata=MetadataQuery(score=True),
+                return_metadata=MetadataQuery(distance=True),
             )
 
             results = []
@@ -365,9 +366,9 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                     "properties": obj.properties,
                 }
 
-                # Add score if available
-                if hasattr(obj.metadata, "score") and obj.metadata.score is not None:
-                    result["score"] = float(obj.metadata.score)
+                # Add distance if available (lower distance = more similar)
+                if hasattr(obj.metadata, "distance") and obj.metadata.distance is not None:
+                    result["distance"] = float(obj.metadata.distance)
 
                 results.append(result)
 

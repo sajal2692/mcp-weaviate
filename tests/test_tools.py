@@ -225,12 +225,12 @@ class TestSearchTools:
         mock_obj1 = MagicMock()
         mock_obj1.uuid = "uuid-1"
         mock_obj1.properties = {"title": "Article 1", "content": "Content 1"}
-        mock_obj1.metadata.score = 0.95
+        mock_obj1.metadata.distance = 0.12
 
         mock_obj2 = MagicMock()
         mock_obj2.uuid = "uuid-2"
         mock_obj2.properties = {"title": "Article 2", "content": "Content 2"}
-        mock_obj2.metadata.score = 0.87
+        mock_obj2.metadata.distance = 0.25
 
         mock_response = MagicMock()
         mock_response.objects = [mock_obj1, mock_obj2]
@@ -265,7 +265,7 @@ class TestSearchTools:
         assert results[0]["id"] == "uuid-1"
         assert results[0]["collection"] == "Articles"
         assert results[0]["properties"]["title"] == "Article 1"
-        assert results[0]["score"] == 0.95
+        assert results[0]["distance"] == 0.12
 
     @patch("src.tools.WeaviateClientManager")
     def test_search_with_tenant(self, mock_manager_class):
