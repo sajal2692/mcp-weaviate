@@ -219,6 +219,62 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             }
 
     @mcp.tool
+    def get_server_info() -> dict[str, Any]:
+        """Get Weaviate server metadata and cluster status.
+
+        Returns server version, cluster node health, and high-level
+        statistics. Useful for verifying deployment state and
+        understanding server capabilities.
+
+        Returns:
+            dict: Server information including:
+                - version: Weaviate server version string
+                - nodes: list of cluster nodes with:
+                    - name: node identifier
+                    - status: node status (e.g. "HEALTHY")
+                    - version: node version
+                    - shard_count: number of shards on node
+                    - object_count: total objects on node
+                - error: error message if operation failed (optional)
+        """
+        try:
+            client = client_manager.get_client()
+            meta = client.get_meta()
+
+            result: dict[str, Any] = {}
+
+            # Extract version from meta
+            if isinstance(meta, dict):
+                result["version"] = meta.get("version", "unknown")
+            else:
+                result["version"] = "unknown"
+
+            # Get cluster node info
+            try:
+                nodes = client.cluster.nodes()
+                node_list = []
+                for node in nodes:
+                    node_info: dict[str, Any] = {
+                        "name": node.name,
+                        "status": str(node.status),
+                        "version": node.version,
+                    }
+                    if hasattr(node, "stats") and node.stats is not None:
+                        node_info["shard_count"] = node.stats.shard_count
+                        node_info["object_count"] = node.stats.object_count
+                    node_list.append(node_info)
+                result["nodes"] = node_list
+            except Exception as e:
+                logger.warning(f"Could not fetch cluster node info: {e}")
+                result["nodes"] = []
+
+            return result
+
+        except Exception as e:
+            logger.error(f"Error getting server info: {e}")
+            return {"error": str(e)}
+
+    @mcp.tool
     def list_collections() -> dict[str, Any]:
         """List all available Weaviate collections.
 
@@ -244,7 +300,9 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         """Get schema information for Weaviate collections.
 
         Retrieves detailed schema information for a specific collection
-        or all collections if no name is specified.
+        or all collections if no name is specified. Includes module
+        configuration (vectorizer, reranker, generative) so clients can
+        determine which search features are available.
 
         Args:
             collection_name: Optional name of a specific collection.
@@ -257,6 +315,12 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                     - properties: list of property definitions
                     - multi_tenancy_enabled: bool
                     - tenant_count: number of tenants (if multi-tenant)
+                    - vectorizer: vectorizer module name (e.g. "text2vec-openai")
+                    - vectorizer_config: vectorizer model settings
+                    - reranker: reranker module name (e.g. "reranker-cohere")
+                    - reranker_config: reranker model settings
+                    - generative: generative module name (e.g. "generative-openai")
+                    - generative_config: generative model settings
                 - For all collections:
                     - Full schema with all collection definitions
                 - error: error message if operation failed (optional)
@@ -271,7 +335,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 properties = []
                 if hasattr(config, "properties") and config.properties:
                     for prop in config.properties:
-                        prop_info = {
+                        prop_info: dict[str, Any] = {
                             "name": prop.name,
                             "data_type": prop.data_type,
                         }
@@ -283,7 +347,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 multi_tenancy_enabled = client_manager.is_multi_tenancy_enabled(
                     collection_name
                 )
-                schema_info = {
+                schema_info: dict[str, Any] = {
                     "collection": collection_name,
                     "properties": properties,
                     "multi_tenancy_enabled": multi_tenancy_enabled,
@@ -301,6 +365,26 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                         schema_info["auto_tenant_creation"] = (
                             config.multi_tenancy_config.auto_tenant_creation
                         )
+
+                # Add vectorizer configuration
+                if hasattr(config, "vectorizer_config") and config.vectorizer_config:
+                    vc = config.vectorizer_config
+                    schema_info["vectorizer"] = str(vc.vectorizer)
+                    schema_info["vectorizer_config"] = vc.model if hasattr(vc, "model") else {}
+                elif hasattr(config, "vectorizer") and config.vectorizer:
+                    schema_info["vectorizer"] = str(config.vectorizer)
+
+                # Add reranker configuration
+                if hasattr(config, "reranker_config") and config.reranker_config:
+                    rc = config.reranker_config
+                    schema_info["reranker"] = str(rc.reranker)
+                    schema_info["reranker_config"] = rc.model if hasattr(rc, "model") else {}
+
+                # Add generative configuration
+                if hasattr(config, "generative_config") and config.generative_config:
+                    gc = config.generative_config
+                    schema_info["generative"] = str(gc.generative)
+                    schema_info["generative_config"] = gc.model if hasattr(gc, "model") else {}
 
                 return schema_info
             else:
@@ -436,6 +520,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         collection_name: str,
         tenant_id: str | None = None,
         limit: int = 5,
+        query_properties: list[str] | None = None,
         where_filter: dict[str, Any] | None = None,
         rerank: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -450,6 +535,11 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             collection_name: Name of the collection to search in.
             tenant_id: Optional tenant ID for multi-tenant collections.
             limit: Maximum number of results to return (default: 5).
+            query_properties: Optional list of property names to search in.
+                If not specified, all text properties are searched.
+                Supports boost weights with caret syntax, e.g.:
+                    ["body"]  — search only the body field
+                    ["body^10", "postTitle"]  — boost body 10x over postTitle
             where_filter: Optional filter to narrow results. Supports:
                 - Single: {"property": "age", "operator": "GreaterThan", "value": 18}
                 - And: {"operator": "And", "operands": [filter1, filter2]}
@@ -499,6 +589,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             response = collection.query.bm25(
                 query=query,
                 limit=limit,
+                query_properties=query_properties,
                 filters=weaviate_filter,
                 rerank=weaviate_rerank,
                 return_metadata=MetadataQuery(score=True),
@@ -549,6 +640,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         tenant_id: str | None = None,
         alpha: float = 0.3,
         limit: int = 5,
+        query_properties: list[str] | None = None,
         where_filter: dict[str, Any] | None = None,
         rerank: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -594,6 +686,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 query=query,
                 alpha=alpha,
                 limit=limit,
+                query_properties=query_properties,
                 filters=weaviate_filter,
                 rerank=weaviate_rerank,
                 return_metadata=MetadataQuery(score=True),
@@ -647,6 +740,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         tenant_id: str | None = None,
         alpha: float = 0.3,
         limit: int = 5,
+        query_properties: list[str] | None = None,
         where_filter: dict[str, Any] | None = None,
         rerank: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -667,6 +761,11 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 - 0.5 = equal weight (50% each)
                 - 0.3 = default (30% vector, 70% keyword)
             limit: Maximum number of results to return (default: 5).
+            query_properties: Optional list of property names to search in
+                (applies to the BM25 component). If not specified, all text
+                properties are searched. Supports boost weights, e.g.:
+                    ["body"]  — search only the body field
+                    ["body^10", "postTitle"]  — boost body 10x over postTitle
             where_filter: Optional filter to narrow results. Supports:
                 - Single: {"property": "age", "operator": "GreaterThan", "value": 18}
                 - And: {"operator": "And", "operands": [filter1, filter2]}
@@ -699,6 +798,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             tenant_id=tenant_id,
             alpha=alpha,
             limit=limit,
+            query_properties=query_properties,
             where_filter=where_filter,
             rerank=rerank,
         )
@@ -709,6 +809,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         collection_name: str,
         tenant_id: str | None = None,
         limit: int = 5,
+        query_properties: list[str] | None = None,
         where_filter: dict[str, Any] | None = None,
         rerank: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -724,6 +825,11 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             collection_name: Name of the collection to search in.
             tenant_id: Optional tenant ID for multi-tenant collections.
             limit: Maximum number of results to return (default: 5).
+            query_properties: Optional list of property names to search in
+                (applies to the BM25 component). If not specified, all text
+                properties are searched. Supports boost weights, e.g.:
+                    ["body"]  — search only the body field
+                    ["body^10", "postTitle"]  — boost body 10x over postTitle
             where_filter: Optional filter to narrow results. Supports:
                 - Single: {"property": "age", "operator": "GreaterThan", "value": 18}
                 - And: {"operator": "And", "operands": [filter1, filter2]}
@@ -745,6 +851,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             tenant_id=tenant_id,
             alpha=0.3,  # Default balanced towards keyword search
             limit=limit,
+            query_properties=query_properties,
             where_filter=where_filter,
             rerank=rerank,
         )

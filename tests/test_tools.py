@@ -22,7 +22,7 @@ class TestToolRegistration:
     """Test that all tools are properly registered."""
 
     def test_all_tools_registered(self):
-        """Test that all 11 expected tools are registered."""
+        """Test that all 12 expected tools are registered."""
         mock_mcp = MockMCP()
         config = WeaviateConfig(
             connection_type="local", host="localhost", port=8080, grpc_port=50051
@@ -33,6 +33,7 @@ class TestToolRegistration:
         expected_tools = {
             "get_config",
             "check_connection",
+            "get_server_info",
             "list_collections",
             "get_schema",
             "semantic_search",
@@ -45,7 +46,7 @@ class TestToolRegistration:
         }
 
         assert set(mock_mcp.tools.keys()) == expected_tools
-        assert len(mock_mcp.tools) == 11
+        assert len(mock_mcp.tools) == 12
 
 
 class TestGetConfigTool:
