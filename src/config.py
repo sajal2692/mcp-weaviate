@@ -19,6 +19,8 @@ class WeaviateConfig(BaseModel):
 
     # Cloud connection parameters (only for cloud connections)
     cluster_url: str | None = None
+
+    # Authentication (works with both local and cloud connections)
     api_key: str | None = None
 
     # Common configuration
@@ -49,7 +51,7 @@ class WeaviateConfig(BaseModel):
                 raise ValueError("grpc_port is required for local connections")
             # Clear cloud-specific parameters
             self.cluster_url = None
-            self.api_key = None
+            # Keep api_key — local instances may also use API key auth
         elif self.connection_type == "cloud":
             # Require cloud connection parameters
             if self.cluster_url is None:

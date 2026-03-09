@@ -49,12 +49,15 @@ class WeaviateClientManager:
 
         logger.info(f"Connecting to local Weaviate at {url} (gRPC: {grpc_url})")
 
-        return weaviate.connect_to_local(
-            host=host,
-            port=port,
-            grpc_port=grpc_port,
-            headers=self.config.additional_headers,
-        )
+        kwargs: dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "grpc_port": grpc_port,
+            "headers": self.config.additional_headers,
+        }
+        if self.config.api_key:
+            kwargs["auth_credentials"] = weaviate.auth.AuthApiKey(self.config.api_key)
+        return weaviate.connect_to_local(**kwargs)
 
     def _create_cloud_client(self, timeout: Timeout) -> weaviate.WeaviateClient:
         """Create a client for Weaviate Cloud Services."""

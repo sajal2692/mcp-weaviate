@@ -85,17 +85,42 @@ class TestWeaviateConfig:
         assert "api_key is required for cloud connections" in str(exc_info.value)
 
     def test_local_config_clears_cloud_params(self):
-        """Test that local config clears cloud-specific parameters."""
+        """Test that local config clears cloud-specific parameters but keeps api_key."""
         config = WeaviateConfig(
             connection_type="local",
             host="localhost",
             port=8080,
             grpc_port=50051,
             cluster_url="https://should-be-cleared.com",
-            api_key="should-be-cleared",
+            api_key="should-be-kept",
         )
 
         assert config.cluster_url is None
+        assert config.api_key == "should-be-kept"
+
+    def test_local_config_with_api_key(self):
+        """Test that local config supports API key authentication."""
+        config = WeaviateConfig(
+            connection_type="local",
+            host="weaviate.internal",
+            port=8080,
+            grpc_port=50051,
+            api_key="test-local-api-key",
+        )
+
+        assert config.connection_type == "local"
+        assert config.host == "weaviate.internal"
+        assert config.api_key == "test-local-api-key"
+
+    def test_local_config_without_api_key(self):
+        """Test that local config works without API key (anonymous access)."""
+        config = WeaviateConfig(
+            connection_type="local",
+            host="localhost",
+            port=8080,
+            grpc_port=50051,
+        )
+
         assert config.api_key is None
 
     def test_cloud_config_clears_local_params(self):

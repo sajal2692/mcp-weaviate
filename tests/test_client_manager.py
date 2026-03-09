@@ -56,7 +56,10 @@ class TestWeaviateClientManager:
 
         assert client == mock_client
         mock_connect_local.assert_called_once_with(
-            host="test-host", port=9080, grpc_port=51051, headers={"X-Test": "value"}
+            host="test-host",
+            port=9080,
+            grpc_port=51051,
+            headers={"X-Test": "value"},
         )
 
     @patch("src.weaviate_client.weaviate.connect_to_local")
@@ -89,6 +92,36 @@ class TestWeaviateClientManager:
                 grpc_port=50051,  # Default
                 headers={},
             )
+
+    @patch("src.weaviate_client.weaviate.auth.AuthApiKey")
+    @patch("src.weaviate_client.weaviate.connect_to_local")
+    def test_create_local_client_with_api_key(self, mock_connect_local, mock_auth):
+        """Test creating a local client with API key authentication."""
+        mock_client = MagicMock(spec=weaviate.WeaviateClient)
+        mock_connect_local.return_value = mock_client
+        mock_auth_instance = MagicMock()
+        mock_auth.return_value = mock_auth_instance
+
+        config = WeaviateConfig(
+            connection_type="local",
+            host="weaviate.internal",
+            port=8080,
+            grpc_port=50051,
+            api_key="test-local-api-key",
+        )
+
+        manager = WeaviateClientManager(config)
+        client = manager.get_client()
+
+        assert client == mock_client
+        mock_auth.assert_called_once_with("test-local-api-key")
+        mock_connect_local.assert_called_once_with(
+            host="weaviate.internal",
+            port=8080,
+            grpc_port=50051,
+            headers={},
+            auth_credentials=mock_auth_instance,
+        )
 
     @patch("src.weaviate_client.weaviate.connect_to_weaviate_cloud")
     def test_create_cloud_client(self, mock_connect_cloud):
