@@ -138,6 +138,120 @@ def build_rerank(rerank_config: dict[str, Any]) -> Rerank:
     return Rerank(prop=prop, query=query)
 
 
+def _matches_single_filter(properties: dict[str, Any], prop: str, operator: str, value: Any) -> bool:
+    """Check if a result's properties satisfy a single filter condition.
+
+    Returns True if the result matches, False otherwise.
+    If the property is missing from the result, returns False (except for IsNone).
+    """
+    actual = properties.get(prop)
+
+    if operator == "IsNone":
+        return (actual is None) == bool(value)
+
+    if actual is None:
+        return False
+
+    if operator == "Equal":
+        return actual == value
+    if operator == "NotEqual":
+        return actual != value
+    if operator == "GreaterThan":
+        return actual > value
+    if operator == "GreaterThanEqual":
+        return actual >= value
+    if operator == "LessThan":
+        return actual < value
+    if operator == "LessThanEqual":
+        return actual <= value
+    if operator == "Like":
+        # Weaviate Like uses * as wildcard — convert to simple check
+        # "*foo*" → contains "foo", "foo*" → startswith "foo", "*foo" → endswith "foo"
+        pattern = str(value)
+        text = str(actual)
+        if pattern.startswith("*") and pattern.endswith("*"):
+            return pattern[1:-1].lower() in text.lower()
+        if pattern.startswith("*"):
+            return text.lower().endswith(pattern[1:].lower())
+        if pattern.endswith("*"):
+            return text.lower().startswith(pattern[:-1].lower())
+        return text.lower() == pattern.lower()
+    if operator == "ContainsAny":
+        if not isinstance(actual, list):
+            return actual in value
+        return bool(set(actual) & set(value))
+    if operator == "ContainsAll":
+        if not isinstance(actual, list):
+            return actual in value
+        return set(value).issubset(set(actual))
+
+    # Unknown operator — don't filter out (be conservative)
+    return True
+
+
+def matches_filter(properties: dict[str, Any], filter_config: dict[str, Any]) -> bool:
+    """Check if a result's properties satisfy a where_filter config.
+
+    Used as a client-side safety net to catch cases where Weaviate
+    silently ignores a filter (e.g. hybrid search with zero matches
+    falling back to unfiltered results).
+
+    Args:
+        properties: The result object's properties dict.
+        filter_config: The original filter config dict passed by the caller.
+
+    Returns:
+        True if the result matches the filter, False otherwise.
+    """
+    operator = filter_config.get("operator")
+
+    if operator == "And":
+        operands = filter_config.get("operands", [])
+        return all(matches_filter(properties, op) for op in operands)
+
+    if operator == "Or":
+        operands = filter_config.get("operands", [])
+        return any(matches_filter(properties, op) for op in operands)
+
+    prop = filter_config.get("property", "")
+    value = filter_config.get("value")
+    return _matches_single_filter(properties, prop, operator or "", value)
+
+
+def _apply_post_filter(
+    results: list[dict[str, Any]],
+    filter_config: dict[str, Any] | None,
+    logger: logging.Logger,
+) -> list[dict[str, Any]]:
+    """Apply client-side post-filter validation as a safety net.
+
+    Weaviate can silently ignore filters in certain edge cases (e.g.
+    hybrid search with zero matching documents falling back to
+    unfiltered results). This catches those cases by verifying each
+    result's properties against the original filter config.
+
+    Args:
+        results: List of result dicts, each containing a "properties" key.
+        filter_config: The original where_filter dict, or None.
+        logger: Logger instance for warnings.
+
+    Returns:
+        Filtered list with only results matching the filter criteria.
+    """
+    if not filter_config or not results:
+        return results
+
+    validated = [r for r in results if matches_filter(r.get("properties", {}), filter_config)]
+    dropped = len(results) - len(validated)
+    if dropped > 0:
+        logger.warning(
+            f"Post-filter validation removed {dropped}/{len(results)} results "
+            f"that did not match the where_filter (Weaviate may have silently "
+            f"ignored the filter)"
+        )
+    return validated
+
+
 def register_tools(mcp: Any, config: WeaviateConfig) -> None:
     """Register all MCP tools with the FastMCP server.
 
@@ -495,6 +609,9 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
 
                 results.append(result)
 
+            # Client-side validation: catch silently ignored filters
+            results = _apply_post_filter(results, where_filter, logger)
+
             return {
                 "results": results,
                 "total": len(results),
@@ -613,6 +730,9 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
 
                 results.append(result)
 
+            # Client-side validation: catch silently ignored filters
+            results = _apply_post_filter(results, where_filter, logger)
+
             return {
                 "results": results,
                 "total": len(results),
@@ -709,6 +829,9 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                     result["rerank_score"] = float(obj.metadata.rerank_score)
 
                 results.append(result)
+
+            # Client-side validation: catch silently ignored filters
+            results = _apply_post_filter(results, where_filter, logger)
 
             return {
                 "results": results,
@@ -923,6 +1046,9 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                         "properties": obj.properties,
                     }
                 )
+
+            # Client-side validation: catch silently ignored filters
+            results = _apply_post_filter(results, where_filter, logger)
 
             return {
                 "results": results,
