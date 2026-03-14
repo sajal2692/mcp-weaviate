@@ -1,6 +1,7 @@
 """Tests for client-side post-filter validation of where_filter results."""
 
 import logging
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from src.config import WeaviateConfig
 from src.tools import (
     _apply_post_filter,
+    _coerce_value_to_match,
     _matches_single_filter,
     matches_filter,
     register_tools,
@@ -135,6 +137,96 @@ class TestMatchesSingleFilter:
         """Unknown operators should not filter out results (conservative)."""
         props = {"field": "value"}
         assert _matches_single_filter(props, "field", "SomeNewOp", "x") is True
+
+
+# ---------------------------------------------------------------------------
+# _coerce_value_to_match and datetime comparison tests
+# ---------------------------------------------------------------------------
+
+
+class TestCoerceValueToMatch:
+    """Tests for type coercion between filter values and property values."""
+
+    def test_datetime_from_rfc3339_z(self):
+        dt = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        result = _coerce_value_to_match(dt, "2026-03-02T00:00:00Z")
+        assert isinstance(result, datetime)
+        assert result == dt
+
+    def test_datetime_from_rfc3339_offset(self):
+        dt = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        result = _coerce_value_to_match(dt, "2026-03-02T00:00:00+00:00")
+        assert isinstance(result, datetime)
+        assert result == dt
+
+    def test_non_datetime_actual_no_coercion(self):
+        assert _coerce_value_to_match("hello", "world") == "world"
+        assert _coerce_value_to_match(42, "42") == "42"
+
+    def test_invalid_date_string_no_coercion(self):
+        dt = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        result = _coerce_value_to_match(dt, "not-a-date")
+        assert result == "not-a-date"
+
+    def test_both_non_string_no_coercion(self):
+        assert _coerce_value_to_match(42, 100) == 100
+
+
+class TestDatetimeFiltering:
+    """Tests that datetime properties work with all comparison operators."""
+
+    def test_equal_datetime(self):
+        dt = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        props = {"uploadDate": dt}
+        assert _matches_single_filter(props, "uploadDate", "Equal", "2026-03-02T00:00:00Z") is True
+
+    def test_equal_datetime_no_match(self):
+        dt = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        props = {"uploadDate": dt}
+        assert _matches_single_filter(props, "uploadDate", "Equal", "2026-03-03T00:00:00Z") is False
+
+    def test_greater_than_datetime(self):
+        dt = datetime(2026, 3, 15, tzinfo=timezone.utc)
+        props = {"uploadDate": dt}
+        assert _matches_single_filter(props, "uploadDate", "GreaterThan", "2026-03-01T00:00:00Z") is True
+        assert _matches_single_filter(props, "uploadDate", "GreaterThan", "2026-03-15T00:00:00Z") is False
+        assert _matches_single_filter(props, "uploadDate", "GreaterThan", "2026-04-01T00:00:00Z") is False
+
+    def test_greater_than_equal_datetime(self):
+        dt = datetime(2026, 3, 15, tzinfo=timezone.utc)
+        props = {"uploadDate": dt}
+        assert _matches_single_filter(props, "uploadDate", "GreaterThanEqual", "2026-03-15T00:00:00Z") is True
+        assert _matches_single_filter(props, "uploadDate", "GreaterThanEqual", "2026-03-16T00:00:00Z") is False
+
+    def test_less_than_datetime(self):
+        dt = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        props = {"uploadDate": dt}
+        assert _matches_single_filter(props, "uploadDate", "LessThan", "2026-04-01T00:00:00Z") is True
+        assert _matches_single_filter(props, "uploadDate", "LessThan", "2026-03-02T00:00:00Z") is False
+
+    def test_less_than_equal_datetime(self):
+        dt = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        props = {"uploadDate": dt}
+        assert _matches_single_filter(props, "uploadDate", "LessThanEqual", "2026-03-02T00:00:00Z") is True
+        assert _matches_single_filter(props, "uploadDate", "LessThanEqual", "2026-03-01T00:00:00Z") is False
+
+    def test_not_equal_datetime(self):
+        dt = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        props = {"uploadDate": dt}
+        assert _matches_single_filter(props, "uploadDate", "NotEqual", "2026-03-03T00:00:00Z") is True
+        assert _matches_single_filter(props, "uploadDate", "NotEqual", "2026-03-02T00:00:00Z") is False
+
+    def test_datetime_with_compound_filter(self):
+        dt = datetime(2026, 3, 15, tzinfo=timezone.utc)
+        props = {"uploadDate": dt, "videoId": "abc123"}
+        f = {
+            "operator": "And",
+            "operands": [
+                {"property": "videoId", "operator": "Equal", "value": "abc123"},
+                {"property": "uploadDate", "operator": "GreaterThanEqual", "value": "2026-03-01T00:00:00Z"},
+            ],
+        }
+        assert matches_filter(props, f) is True
 
 
 # ---------------------------------------------------------------------------

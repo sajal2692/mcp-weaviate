@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from weaviate.classes.query import Filter, MetadataQuery, Rerank
@@ -138,6 +139,25 @@ def build_rerank(rerank_config: dict[str, Any]) -> Rerank:
     return Rerank(prop=prop, query=query)
 
 
+def _coerce_value_to_match(actual: Any, value: Any) -> Any:
+    """Coerce a filter value to match the type of the actual property value.
+
+    Weaviate returns datetime properties as datetime objects, but filter
+    values arrive as strings (e.g. "2026-03-02T00:00:00Z"). Without
+    coercion, comparisons silently fail (Equal) or raise TypeError
+    (GreaterThan, LessThan, etc.).
+    """
+    if isinstance(actual, datetime) and isinstance(value, str):
+        try:
+            # Try ISO 8601 / RFC 3339 parsing
+            # Handle trailing Z (UTC shorthand)
+            v = value.replace("Z", "+00:00") if value.endswith("Z") else value
+            return datetime.fromisoformat(v)
+        except (ValueError, TypeError):
+            return value
+    return value
+
+
 def _matches_single_filter(properties: dict[str, Any], prop: str, operator: str, value: Any) -> bool:
     """Check if a result's properties satisfy a single filter condition.
 
@@ -151,6 +171,9 @@ def _matches_single_filter(properties: dict[str, Any], prop: str, operator: str,
 
     if actual is None:
         return False
+
+    # Coerce value to match actual's type (handles datetime vs string)
+    value = _coerce_value_to_match(actual, value)
 
     if operator == "Equal":
         return actual == value
