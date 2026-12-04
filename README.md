@@ -4,16 +4,18 @@ A Model Context Protocol (MCP) server that provides seamless integration with We
 
 ## Features
 
-The Weaviate MCP Server currently provides 11 essential tools for interacting with your Weaviate instance:
+The Weaviate MCP Server currently provides 13 tools for interacting with your Weaviate instance:
 
 ### Connection & Configuration
 - **`get_config`** - View current Weaviate configuration (with sensitive values masked)
 - **`check_connection`** - Test connection to your Weaviate instance
+- **`get_server_info`** - Server version and cluster node status
 
 ### Schema & Collection Management
 - **`list_collections`** - List all available collections in your database
 - **`get_schema`** - Get detailed schema information for specific collections or all collections
 - **`get_collection_objects`** - Retrieve objects from collections with pagination support
+- **`get_objects_by_id`** - Fetch up to 20 specific objects by UUID, e.g. full text for a few search hits
 
 ### Search Capabilities (Primary Focus)
 - **`search`** - Simplified search interface using hybrid search by default
@@ -137,12 +139,39 @@ Combines semantic and keyword search using Reciprocal Rank Fusion (RRF).
   - 0.5 = equal weight
   - 0.3 = default (30% semantic, 70% keyword)
 
+### Choosing returned properties
+
+All search tools and `get_collection_objects` accept `return_properties`, a list of property names to return on each result. Omitted, every property is returned, as before; long text fields (transcripts, descriptions) can make that large. `[]` returns only ids and scores.
+
+```json
+{"query": "Istanbul peace negotiations", "collection_name": "VideoChapterChunkPodcasts",
+ "limit": 6, "return_properties": ["videoId", "videoTitle", "uploadDate", "chapterTitle"]}
+```
+
+- An unknown property name is an error that lists the valid names; it is never silently dropped.
+- The `rerank` property and the `where_filter` properties do not need to be in the list.
+- `max_chars` (optional, at least 1) cuts every returned string property to that length and lists the cut properties in the result's `truncated` field.
+
+Two-step pattern: search with a short list, then fetch full text with `get_objects_by_id` for the few results worth reading.
+
 ### Collection Management
 
 #### `get_collection_objects`
 Retrieve objects from a collection with pagination support:
 - `limit`: Maximum number of objects to return
 - `offset`: Number of objects to skip (for pagination)
+
+#### `get_objects_by_id`
+Fetch 1 to 20 objects by UUID, in the order given:
+- `ids`: object UUIDs; an invalid UUID is an error, a valid one with no object is listed in `not_found`
+- `return_properties`, `max_chars`, `tenant_id`: as for the search tools
+
+## Changelog
+
+### 0.3.0
+- `return_properties` and `max_chars` on `search`, `semantic_search`, `keyword_search`, `hybrid_search` and `get_collection_objects`
+- New tool `get_objects_by_id`
+- Calls without the new parameters behave as before
 
 ### Multi-Tenancy
 

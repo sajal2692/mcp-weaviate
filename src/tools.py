@@ -1,4 +1,5 @@
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -275,6 +276,132 @@ def _apply_post_filter(
     return validated
 
 
+MAX_IDS_PER_FETCH = 20
+
+
+def normalize_return_properties(return_properties: list[str] | None) -> list[str] | None:
+    """Validate the shape of return_properties and collapse duplicates.
+
+    Returns None when every property should be returned, otherwise the
+    requested names in first-seen order. Does not check names against the
+    schema; see validate_property_names.
+    """
+    if return_properties is None:
+        return None
+    if not isinstance(return_properties, list):
+        raise ValueError("return_properties must be a list of property names or null")
+    seen: list[str] = []
+    for name in return_properties:
+        if not isinstance(name, str) or not name:
+            raise ValueError(
+                f"return_properties must contain non-empty strings, got {name!r}"
+            )
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def validate_max_chars(max_chars: int | None) -> None:
+    """Reject a max_chars value below 1."""
+    if max_chars is None:
+        return
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
+        raise ValueError(f"max_chars must be an integer of at least 1, got {max_chars!r}")
+
+
+def filter_property_names(filter_config: dict[str, Any] | None) -> list[str]:
+    """Collect every property name referenced by a where_filter config."""
+    if not filter_config:
+        return []
+    names: list[str] = []
+    operands = filter_config.get("operands")
+    if filter_config.get("operator") in ("And", "Or") and isinstance(operands, list):
+        for op in operands:
+            if isinstance(op, dict):
+                for name in filter_property_names(op):
+                    if name not in names:
+                        names.append(name)
+        return names
+    prop = filter_config.get("property")
+    if isinstance(prop, str) and prop:
+        names.append(prop)
+    return names
+
+
+def properties_to_fetch(
+    requested: list[str] | None, where_filter: dict[str, Any] | None
+) -> list[str] | None:
+    """Properties to ask Weaviate for, given the caller's selection.
+
+    The client-side post-filter reads the where_filter properties from each
+    result, so they are fetched even when not requested and stripped later.
+    The rerank property is not added: Weaviate reranks on the stored object
+    regardless of the selection.
+    """
+    if requested is None:
+        return None
+    fetch = list(requested)
+    for name in filter_property_names(where_filter):
+        if name not in fetch:
+            fetch.append(name)
+    return fetch
+
+
+def shape_results(
+    results: list[dict[str, Any]],
+    requested: list[str] | None,
+    max_chars: int | None,
+) -> list[dict[str, Any]]:
+    """Project each result's properties onto the selection, then truncate.
+
+    Runs after reranking and post-filtering, so neither is affected. A
+    requested property that is missing from a result comes back as null.
+    Weaviate can return properties nobody asked for (it adds the rerank
+    property, and the driver adds filter properties); those are dropped.
+    """
+    if requested is None and max_chars is None:
+        return results
+    for result in results:
+        props = result.get("properties") or {}
+        if requested is not None:
+            props = {name: props.get(name) for name in requested}
+        else:
+            props = dict(props)
+        if max_chars is not None:
+            truncated = []
+            for name, value in props.items():
+                if isinstance(value, str) and len(value) > max_chars:
+                    props[name] = value[:max_chars]
+                    truncated.append(name)
+            if truncated:
+                result["truncated"] = truncated
+        result["properties"] = props
+    return results
+
+
+def normalize_ids(ids: list[str]) -> list[str]:
+    """Validate a list of object UUIDs; return canonical forms, duplicates collapsed."""
+    if not isinstance(ids, list) or not ids:
+        raise ValueError("ids must be a non-empty list of object UUIDs")
+    if len(ids) > MAX_IDS_PER_FETCH:
+        raise ValueError(
+            f"ids may hold at most {MAX_IDS_PER_FETCH} UUIDs, got {len(ids)}"
+        )
+    invalid = []
+    canonical: list[str] = []
+    for raw in ids:
+        try:
+            value = str(uuid.UUID(str(raw)))
+        except (ValueError, TypeError, AttributeError):
+            invalid.append(raw)
+            continue
+        if value not in canonical:
+            canonical.append(value)
+    if invalid:
+        raise ValueError(f"Not valid UUIDs: {', '.join(repr(i) for i in invalid)}")
+    return canonical
+
+
 def register_tools(mcp: Any, config: WeaviateConfig) -> None:
     """Register all MCP tools with the FastMCP server.
 
@@ -289,6 +416,48 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
 
     logger = logging.getLogger(__name__)
     client_manager = WeaviateClientManager(config)
+    property_name_cache: dict[str, list[str]] = {}
+
+    def _collection_property_names(collection_name: str, refresh: bool = False) -> list[str]:
+        """Property names of a collection from its schema, cached per collection."""
+        if refresh or collection_name not in property_name_cache:
+            client = client_manager.get_client()
+            coll_config = client.collections.get(collection_name).config.get()
+            property_name_cache[collection_name] = [
+                p.name for p in (coll_config.properties or [])
+            ]
+        return property_name_cache[collection_name]
+
+    def _prepare_selection(
+        collection_name: str,
+        return_properties: list[str] | None,
+        max_chars: int | None,
+    ) -> list[str] | None:
+        """Validate return_properties and max_chars before any query runs.
+
+        Raises ValueError, which the tools turn into their usual error
+        response, when a name is not a property of the collection. The
+        schema cache is refreshed once before rejecting a name, so a newly
+        added property is not refused.
+        """
+        validate_max_chars(max_chars)
+        requested = normalize_return_properties(return_properties)
+        if not requested:
+            return requested
+        known = _collection_property_names(collection_name)
+        if any(name not in known for name in requested):
+            known = _collection_property_names(collection_name, refresh=True)
+        unknown = [name for name in requested if name not in known]
+        if unknown:
+            hint = ""
+            if any("^" in name for name in unknown):
+                hint = " The '^' boost syntax belongs in query_properties, not here."
+            raise ValueError(
+                f"Unknown property name(s) in return_properties for collection "
+                f"{collection_name}: {', '.join(unknown)}. "
+                f"Valid property names: {', '.join(known)}.{hint}"
+            )
+        return requested
 
     @mcp.tool
     def get_config() -> dict[str, Any]:
@@ -547,6 +716,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         limit: int = 5,
         where_filter: dict[str, Any] | None = None,
         rerank: dict[str, Any] | None = None,
+        return_properties: list[str] | None = None,
+        max_chars: int | None = None,
     ) -> dict[str, Any]:
         """Search for objects in Weaviate using vector similarity.
 
@@ -569,13 +740,26 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 enabled on the Weaviate server (e.g., reranker-cohere). Format:
                     {"property": "content"}
                     {"property": "content", "query": "custom rerank query"}
+                The rerank property does not need to be in return_properties.
+            return_properties: Optional list of property names to return on
+                each result, e.g. ["videoId", "videoTitle", "uploadDate"].
+                Omit it to return every property, which can be large (full
+                transcripts, descriptions). Passing a short list is recommended;
+                fetch full text later with get_objects_by_id. [] returns no
+                properties, only ids and scores. Names are exact and
+                case-sensitive; an unknown name is an error.
+            max_chars: Optional cap on the length of every returned string
+                property (at least 1). Cut properties are listed in the
+                result's "truncated" field. Applied after reranking.
 
         Returns:
             dict: Search results including:
                 - results: list of matching objects with:
                     - id: object UUID
                     - collection: collection name
-                    - properties: object properties
+                    - properties: object properties (only those in
+                      return_properties, if given)
+                    - truncated: names of properties cut by max_chars (if any)
                     - distance: vector distance (lower is more similar)
                     - rerank_score: reranking score (if rerank was used)
                 - total: number of results returned
@@ -593,6 +777,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             else:
                 client = client_manager.get_client()
                 collection = client.collections.get(collection_name)
+
+            requested = _prepare_selection(collection_name, return_properties, max_chars)
 
             # Build filter if provided
             weaviate_filter = None
@@ -612,6 +798,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 filters=weaviate_filter,
                 rerank=weaviate_rerank,
                 return_metadata=MetadataQuery(distance=True),
+                return_properties=properties_to_fetch(requested, where_filter),
             )
 
             results = []
@@ -634,6 +821,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
 
             # Client-side validation: catch silently ignored filters
             results = _apply_post_filter(results, where_filter, logger)
+            results = shape_results(results, requested, max_chars)
 
             return {
                 "results": results,
@@ -663,6 +851,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         query_properties: list[str] | None = None,
         where_filter: dict[str, Any] | None = None,
         rerank: dict[str, Any] | None = None,
+        return_properties: list[str] | None = None,
+        max_chars: int | None = None,
     ) -> dict[str, Any]:
         """Search for objects in Weaviate using BM25 keyword search.
 
@@ -690,13 +880,26 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 enabled on the Weaviate server (e.g., reranker-cohere). Format:
                     {"property": "content"}
                     {"property": "content", "query": "custom rerank query"}
+                The rerank property does not need to be in return_properties.
+            return_properties: Optional list of property names to return on
+                each result, e.g. ["videoId", "videoTitle", "uploadDate"].
+                Omit it to return every property, which can be large (full
+                transcripts, descriptions). Passing a short list is recommended;
+                fetch full text later with get_objects_by_id. [] returns no
+                properties, only ids and scores. Names are exact and
+                case-sensitive; an unknown name is an error.
+            max_chars: Optional cap on the length of every returned string
+                property (at least 1). Cut properties are listed in the
+                result's "truncated" field. Applied after reranking.
 
         Returns:
             dict: Search results including:
                 - results: list of matching objects with:
                     - id: object UUID
                     - collection: collection name
-                    - properties: object properties
+                    - properties: object properties (only those in
+                      return_properties, if given)
+                    - truncated: names of properties cut by max_chars (if any)
                     - score: BM25 relevance score
                     - rerank_score: reranking score (if rerank was used)
                 - total: number of results returned
@@ -714,6 +917,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             else:
                 client = client_manager.get_client()
                 collection = client.collections.get(collection_name)
+
+            requested = _prepare_selection(collection_name, return_properties, max_chars)
 
             # Build filter if provided
             weaviate_filter = None
@@ -733,6 +938,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 filters=weaviate_filter,
                 rerank=weaviate_rerank,
                 return_metadata=MetadataQuery(score=True),
+                return_properties=properties_to_fetch(requested, where_filter),
             )
 
             results = []
@@ -755,6 +961,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
 
             # Client-side validation: catch silently ignored filters
             results = _apply_post_filter(results, where_filter, logger)
+            results = shape_results(results, requested, max_chars)
 
             return {
                 "results": results,
@@ -786,6 +993,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         query_properties: list[str] | None = None,
         where_filter: dict[str, Any] | None = None,
         rerank: dict[str, Any] | None = None,
+        return_properties: list[str] | None = None,
+        max_chars: int | None = None,
     ) -> dict[str, Any]:
         """Internal helper function to perform hybrid search.
 
@@ -814,6 +1023,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 client = client_manager.get_client()
                 collection = client.collections.get(collection_name)
 
+            requested = _prepare_selection(collection_name, return_properties, max_chars)
+
             # Build filter if provided
             weaviate_filter = None
             if where_filter:
@@ -833,6 +1044,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 filters=weaviate_filter,
                 rerank=weaviate_rerank,
                 return_metadata=MetadataQuery(score=True),
+                return_properties=properties_to_fetch(requested, where_filter),
             )
 
             results = []
@@ -855,6 +1067,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
 
             # Client-side validation: catch silently ignored filters
             results = _apply_post_filter(results, where_filter, logger)
+            results = shape_results(results, requested, max_chars)
 
             return {
                 "results": results,
@@ -889,6 +1102,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         query_properties: list[str] | None = None,
         where_filter: dict[str, Any] | None = None,
         rerank: dict[str, Any] | None = None,
+        return_properties: list[str] | None = None,
+        max_chars: int | None = None,
     ) -> dict[str, Any]:
         """Search for objects using hybrid search (BM25 + vector).
 
@@ -922,13 +1137,26 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 enabled on the Weaviate server (e.g., reranker-cohere). Format:
                     {"property": "content"}
                     {"property": "content", "query": "custom rerank query"}
+                The rerank property does not need to be in return_properties.
+            return_properties: Optional list of property names to return on
+                each result, e.g. ["videoId", "videoTitle", "uploadDate"].
+                Omit it to return every property, which can be large (full
+                transcripts, descriptions). Passing a short list is recommended;
+                fetch full text later with get_objects_by_id. [] returns no
+                properties, only ids and scores. Names are exact and
+                case-sensitive; an unknown name is an error.
+            max_chars: Optional cap on the length of every returned string
+                property (at least 1). Cut properties are listed in the
+                result's "truncated" field. Applied after reranking.
 
         Returns:
             dict: Search results including:
                 - results: list of matching objects with:
                     - id: object UUID
                     - collection: collection name
-                    - properties: object properties
+                    - properties: object properties (only those in
+                      return_properties, if given)
+                    - truncated: names of properties cut by max_chars (if any)
                     - score: combined relevance score
                     - rerank_score: reranking score (if rerank was used)
                 - total: number of results returned
@@ -947,6 +1175,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             query_properties=query_properties,
             where_filter=where_filter,
             rerank=rerank,
+            return_properties=return_properties,
+            max_chars=max_chars,
         )
 
     @mcp.tool
@@ -958,6 +1188,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         query_properties: list[str] | None = None,
         where_filter: dict[str, Any] | None = None,
         rerank: dict[str, Any] | None = None,
+        return_properties: list[str] | None = None,
+        max_chars: int | None = None,
     ) -> dict[str, Any]:
         """Search for objects in Weaviate (uses hybrid search by default).
 
@@ -986,6 +1218,17 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 enabled on the Weaviate server (e.g., reranker-cohere). Format:
                     {"property": "content"}
                     {"property": "content", "query": "custom rerank query"}
+                The rerank property does not need to be in return_properties.
+            return_properties: Optional list of property names to return on
+                each result, e.g. ["videoId", "videoTitle", "uploadDate"].
+                Omit it to return every property, which can be large (full
+                transcripts, descriptions). Passing a short list is recommended;
+                fetch full text later with get_objects_by_id. [] returns no
+                properties, only ids and scores. Names are exact and
+                case-sensitive; an unknown name is an error.
+            max_chars: Optional cap on the length of every returned string
+                property (at least 1). Cut properties are listed in the
+                result's "truncated" field. Applied after reranking.
 
         Returns:
             dict: Search results (same format as hybrid_search).
@@ -1000,6 +1243,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             query_properties=query_properties,
             where_filter=where_filter,
             rerank=rerank,
+            return_properties=return_properties,
+            max_chars=max_chars,
         )
 
     @mcp.tool
@@ -1009,6 +1254,8 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
         limit: int = 10,
         offset: int = 0,
         where_filter: dict[str, Any] | None = None,
+        return_properties: list[str] | None = None,
+        max_chars: int | None = None,
     ) -> dict[str, Any]:
         """Get objects from a specific collection.
 
@@ -1027,13 +1274,25 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 - Or: {"operator": "Or", "operands": [filter1, filter2]}
                 Operators: Equal, NotEqual, GreaterThan, GreaterThanEqual,
                 LessThan, LessThanEqual, Like, ContainsAny, ContainsAll, IsNone.
+            return_properties: Optional list of property names to return on
+                each result, e.g. ["videoId", "videoTitle", "uploadDate"].
+                Omit it to return every property, which can be large (full
+                transcripts, descriptions). Passing a short list is recommended;
+                fetch full text later with get_objects_by_id. [] returns no
+                properties, only ids and scores. Names are exact and
+                case-sensitive; an unknown name is an error.
+            max_chars: Optional cap on the length of every returned string
+                property (at least 1). Cut properties are listed in the
+                result's "truncated" field. Applied after reranking.
 
         Returns:
             dict: Retrieved objects including:
                 - results: list of objects with:
                     - id: object UUID
                     - collection: collection name
-                    - properties: object properties
+                    - properties: object properties (only those in
+                      return_properties, if given)
+                    - truncated: names of properties cut by max_chars (if any)
                 - total: number of objects returned
                 - collection_name: collection name
                 - tenant_id: tenant ID if specified
@@ -1051,13 +1310,18 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
                 client = client_manager.get_client()
                 collection = client.collections.get(collection_name)
 
+            requested = _prepare_selection(collection_name, return_properties, max_chars)
+
             # Build filter if provided
             weaviate_filter = None
             if where_filter:
                 weaviate_filter = build_filter(where_filter)
 
             response = collection.query.fetch_objects(
-                limit=limit, offset=offset, filters=weaviate_filter
+                limit=limit,
+                offset=offset,
+                filters=weaviate_filter,
+                return_properties=properties_to_fetch(requested, where_filter),
             )
 
             results = []
@@ -1072,6 +1336,7 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
 
             # Client-side validation: catch silently ignored filters
             results = _apply_post_filter(results, where_filter, logger)
+            results = shape_results(results, requested, max_chars)
 
             return {
                 "results": results,
@@ -1089,6 +1354,100 @@ def register_tools(mcp: Any, config: WeaviateConfig) -> None:
             return {
                 "error": str(e),
                 "results": [],
+                "total": 0,
+                "collection_name": collection_name,
+                "tenant_id": tenant_id,
+            }
+
+    @mcp.tool
+    def get_objects_by_id(
+        collection_name: str,
+        ids: list[str],
+        return_properties: list[str] | None = None,
+        tenant_id: str | None = None,
+        max_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch specific objects from a collection by their UUIDs.
+
+        Use this for the second step of a two-step pattern: first search
+        with a short return_properties list (titles, dates, ids), then
+        fetch full text only for the few results worth reading, e.g.
+        ids=["42c9eeca-d8b3-5b54-9f03-5528b26e3d36"],
+        return_properties=["transcript"].
+
+        Args:
+            collection_name: Name of the collection the objects belong to.
+            ids: 1 to 20 object UUIDs, as returned in the "id" field of
+                search results. An invalid UUID is an error and nothing is
+                fetched; a valid UUID with no object goes in "not_found".
+            return_properties: Optional list of property names to return,
+                e.g. ["transcript", "chunkTokens"]. Omit it to return every
+                property. [] returns no properties. Names are exact and
+                case-sensitive; an unknown name is an error.
+            tenant_id: Optional tenant ID for multi-tenant collections.
+            max_chars: Optional cap on the length of every returned string
+                property (at least 1). Cut properties are listed in the
+                result's "truncated" field.
+
+        Returns:
+            dict: Fetched objects including:
+                - results: objects in the order of ids, each with:
+                    - id: object UUID
+                    - collection: collection name
+                    - properties: object properties
+                    - truncated: names of properties cut by max_chars (if any)
+                - not_found: requested ids with no object
+                - total: number of objects returned
+                - collection_name: collection name
+                - tenant_id: tenant ID if specified
+                - error: error message if retrieval failed (optional)
+        """
+        try:
+            wanted = normalize_ids(ids)
+
+            if tenant_id:
+                collection = client_manager.get_collection_with_tenant(
+                    collection_name, tenant_id
+                )
+            else:
+                client = client_manager.get_client()
+                collection = client.collections.get(collection_name)
+
+            requested = _prepare_selection(collection_name, return_properties, max_chars)
+
+            response = collection.query.fetch_objects(
+                filters=Filter.by_id().contains_any(wanted),
+                limit=len(wanted),
+                return_properties=requested,
+            )
+
+            by_id: dict[str, dict[str, Any]] = {}
+            for obj in response.objects:
+                object_id = str(obj.uuid)
+                by_id[object_id] = {
+                    "id": object_id,
+                    "collection": collection_name,
+                    "properties": obj.properties,
+                }
+
+            results = [by_id[i] for i in wanted if i in by_id]
+            not_found = [i for i in wanted if i not in by_id]
+            results = shape_results(results, requested, max_chars)
+
+            return {
+                "results": results,
+                "not_found": not_found,
+                "total": len(results),
+                "collection_name": collection_name,
+                "tenant_id": tenant_id,
+            }
+
+        except Exception as e:
+            logger.error(f"Error fetching objects by id from {collection_name}: {e}")
+            return {
+                "error": str(e),
+                "results": [],
+                "not_found": [],
                 "total": 0,
                 "collection_name": collection_name,
                 "tenant_id": tenant_id,

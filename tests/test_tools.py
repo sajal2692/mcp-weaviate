@@ -22,7 +22,7 @@ class TestToolRegistration:
     """Test that all tools are properly registered."""
 
     def test_all_tools_registered(self):
-        """Test that all 12 expected tools are registered."""
+        """Test that all 13 expected tools are registered."""
         mock_mcp = MockMCP()
         config = WeaviateConfig(
             connection_type="local", host="localhost", port=8080, grpc_port=50051
@@ -41,12 +41,13 @@ class TestToolRegistration:
             "hybrid_search",
             "search",
             "get_collection_objects",
+            "get_objects_by_id",
             "is_multi_tenancy_enabled",
             "get_tenant_list",
         }
 
         assert set(mock_mcp.tools.keys()) == expected_tools
-        assert len(mock_mcp.tools) == 12
+        assert len(mock_mcp.tools) == 13
 
 
 class TestGetConfigTool:
@@ -466,5 +467,5 @@ class TestGetCollectionObjectsTool:
         assert results[0]["properties"]["title"] == "Object 1"
 
         mock_collection.query.fetch_objects.assert_called_once_with(
-            limit=10, offset=0, filters=None
+            limit=10, offset=0, filters=None, return_properties=None
         )
