@@ -22,7 +22,7 @@ class TestToolRegistration:
     """Test that all tools are properly registered."""
 
     def test_all_tools_registered(self):
-        """Test that all 11 expected tools are registered."""
+        """Test that all 13 expected tools are registered."""
         mock_mcp = MockMCP()
         config = WeaviateConfig(
             connection_type="local", host="localhost", port=8080, grpc_port=50051
@@ -33,6 +33,7 @@ class TestToolRegistration:
         expected_tools = {
             "get_config",
             "check_connection",
+            "get_server_info",
             "list_collections",
             "get_schema",
             "semantic_search",
@@ -40,12 +41,13 @@ class TestToolRegistration:
             "hybrid_search",
             "search",
             "get_collection_objects",
+            "get_objects_by_id",
             "is_multi_tenancy_enabled",
             "get_tenant_list",
         }
 
         assert set(mock_mcp.tools.keys()) == expected_tools
-        assert len(mock_mcp.tools) == 11
+        assert len(mock_mcp.tools) == 13
 
 
 class TestGetConfigTool:
@@ -225,12 +227,12 @@ class TestSearchTools:
         mock_obj1 = MagicMock()
         mock_obj1.uuid = "uuid-1"
         mock_obj1.properties = {"title": "Article 1", "content": "Content 1"}
-        mock_obj1.metadata.score = 0.95
+        mock_obj1.metadata.distance = 0.12
 
         mock_obj2 = MagicMock()
         mock_obj2.uuid = "uuid-2"
         mock_obj2.properties = {"title": "Article 2", "content": "Content 2"}
-        mock_obj2.metadata.score = 0.87
+        mock_obj2.metadata.distance = 0.25
 
         mock_response = MagicMock()
         mock_response.objects = [mock_obj1, mock_obj2]
@@ -265,7 +267,7 @@ class TestSearchTools:
         assert results[0]["id"] == "uuid-1"
         assert results[0]["collection"] == "Articles"
         assert results[0]["properties"]["title"] == "Article 1"
-        assert results[0]["score"] == 0.95
+        assert results[0]["distance"] == 0.12
 
     @patch("src.tools.WeaviateClientManager")
     def test_search_with_tenant(self, mock_manager_class):
@@ -464,4 +466,6 @@ class TestGetCollectionObjectsTool:
         assert results[0]["id"] == "obj-1"
         assert results[0]["properties"]["title"] == "Object 1"
 
-        mock_collection.query.fetch_objects.assert_called_once_with(limit=10, offset=0)
+        mock_collection.query.fetch_objects.assert_called_once_with(
+            limit=10, offset=0, filters=None, return_properties=None
+        )

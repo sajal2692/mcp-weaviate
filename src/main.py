@@ -98,9 +98,8 @@ def main(
 
     # Note: Validation is now handled in WeaviateConfig constructor
 
-    # Initialize FastMCP server with stateless_http for remote deployments
-    use_stateless = transport == "streamable-http"
-    mcp = FastMCP("Weaviate MCP Server", stateless_http=use_stateless)
+    # Initialize FastMCP server
+    mcp = FastMCP("Weaviate MCP Server")
 
     # Register tools with the server
     register_tools(mcp, config)
@@ -116,7 +115,7 @@ def main(
     if transport == "stdio":
         mcp.run()
     else:
-        mcp.run(transport=transport, host=http_host, port=http_port)
+        mcp.run(transport=transport, host=http_host, port=http_port, stateless_http=True)
 
 
 if __name__ == "__main__":
